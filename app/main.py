@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 
 from app.config import settings
 from app.db import connect_to_mongo, close_mongo_connection
-from app.api.v1 import item_def, hazop, hara, mechanism, fsr, gates, staleness
+from app.api.v1 import item_def, hazop, hara, mechanisms, fsr, gates, staleness
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):

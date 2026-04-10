@@ -85,27 +85,30 @@ class HazopAdapter:
     # --------------------------------------------------------------------------
 
     async def get_run_output(self, run_id: str) -> dict:
-        """
-        Pull the full HAZOP study payload for snapshotting.
-
-        Same endpoint as get_run but returns the complete response including:
-          dataSetup.functions  → [{functionId, name, description, order, ...}]
-          dataSetup.guidewords → [{guidewordId, name, ...}]
-          dataSetup.hazards    → [{hazardId, name, description, severity, ...}]
-          architecture.diagrams
-          worksheet / status / version
-
-        The snapshot service SHA-256 hashes this payload.
-        store_hazards_from_hazop then extracts dataSetup for traceability.
-        """
         async with httpx.AsyncClient() as client:
+            # Pull full study payload
             r = await client.get(
                 f"{self.base_url}/api/v1/hazop/{run_id}",
                 headers=self.headers,
                 timeout=TIMEOUT,
             )
             r.raise_for_status()
-            return r.json()
+            payload = r.json()
+
+            # Pull mappings separately and merge in
+            try:
+                m = await client.get(
+                    f"{self.base_url}/api/v1/hazard-mapping/overrides/{run_id}",
+                    headers=self.headers,
+                    timeout=TIMEOUT,
+                )
+                m.raise_for_status()
+                payload["mappings"] = m.json()
+            except Exception as e:
+                logger.warning(f"[HAZOP ADAPTER] Failed to fetch mappings for {run_id}: {e}")
+                payload["mappings"] = []
+
+            return payload
 
     # --------------------------------------------------------------------------
     # CREATE — called from Stage 1 "create new HAZOP" flow
@@ -120,12 +123,112 @@ class HazopAdapter:
             r = await client.post(
                 f"{self.base_url}/api/v1/projects/{project_id}/hazop",
                 headers=self.headers,
-                json={"name": name},
+                json={"name": name, "origin": "requirements"},
                 timeout=TIMEOUT,
             )
             r.raise_for_status()
             return r.json()
 
+
+    # --------------------------------------------------------------------------
+    # ADD Functions + Hazard to the new document
+    # --------------------------------------------------------------------------
+
+    async def seed_functions(self, project_id: str, hazop_id: str, functions: list, uploaded_by: str) -> dict:
+        payload = {
+            "projectId": project_id,
+            "hazopStudyId": hazop_id,
+            "uploadedBy": uploaded_by,
+            "functions": [
+                {
+                    "functionId": f["ref_id"],
+                    "name": f["name"],
+                    "description": f.get("description",""),
+                }
+                for f in functions if f.get("name")
+            ],
+        }
+        if not payload["functions"]:
+            return {"seeded": 0}
+        async with httpx.AsyncClient() as client:
+            r = await client.post(
+                f"{self.base_url}/api/v1/hazop-data/functions/manual",
+                headers=self.headers,
+                json=payload,
+                timeout=TIMEOUT,
+            )
+            r.raise_for_status()
+            return r.json()
+        
+    async def seed_hazards(self, project_id: str, hazop_id: str, hazards: list, uploaded_by: str) -> dict:
+        payload = {
+            "projectId":     project_id,
+            "hazopStudyId":  hazop_id,
+            "uploadedBy":    uploaded_by,
+            "hazards": [
+                {
+                    "hazardId":    h["ref_id"],
+                    "name":        h["description"] or h["ref_id"],
+                    "description": h.get("description", ""),
+                }
+                for h in hazards if h.get("ref_id")
+            ],
+        }
+        if not payload["hazards"]:
+            return {"seeded": 0}
+        async with httpx.AsyncClient() as client:
+            r = await client.post(
+                f"{self.base_url}/api/v1/hazop-data/hazards/manual",
+                headers=self.headers,
+                json=payload,
+                timeout=TIMEOUT,
+            )
+            r.raise_for_status()
+            return r.json()
+    
+    async def delete_run(self, run_id: str) -> dict:
+        async with httpx.AsyncClient() as client:
+            r = await client.delete(
+                f"{self.base_url}/api/v1/hazop/{run_id}",
+                headers=self.headers,
+                timeout=TIMEOUT,
+            )
+            r.raise_for_status()
+            return r.json()
+
+    async def rename_run(self, run_id: str, name: str) -> dict:
+        async with httpx.AsyncClient() as client:
+            r = await client.patch(
+                f"{self.base_url}/api/v1/hazop/{run_id}/rename",
+                headers=self.headers,
+                json={"name": name},
+                timeout=TIMEOUT,
+            )
+            r.raise_for_status()
+            return r.json()
+        
+    async def clear_seeded_functions(self, hazop_id: str) -> dict:
+        async with httpx.AsyncClient() as client:
+            r = await client.delete(
+                f"{self.base_url}/api/v1/hazop-data/functions/study/{hazop_id}/seeded",
+                headers=self.headers,
+                timeout=TIMEOUT,
+            )
+            r.raise_for_status()
+            return r.json()
+
+    async def clear_seeded_hazards(self, hazop_id: str) -> dict:
+        async with httpx.AsyncClient() as client:
+            r = await client.delete(
+                f"{self.base_url}/api/v1/hazop-data/hazards/study/{hazop_id}/seeded",
+                headers=self.headers,
+                timeout=TIMEOUT,
+            )
+            r.raise_for_status()
+            return r.json()
+
+    
+       
     # --------------------------------------------------------------------------
     # HELPERS
     # --------------------------------------------------------------------------

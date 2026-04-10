@@ -35,44 +35,56 @@ class ExtractionService:
 
         Returns a list of dicts ready to populate the frontend table inline.
         For functions:  [{ref_id, name, description, source}]
-        For scenarios:  [{ref_id, name, conditions, source}]
+        For scenarios:  [{operating_scenario_id, type, scenario, exposure, exposure_rationale, source}]
         """
         if content_type in ("text/csv", "application/vnd.ms-excel",
-                            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"):
-            return await self._extract_from_csv(file_data, extraction_type)
+                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"):
+                return await self._extract_from_csv(file_data, content_type, extraction_type)
 
         if content_type in ("image/png", "image/jpeg", "application/pdf"):
-            return await self._extract_from_image(file_data, extraction_type)
+            return await self._extract_from_image(file_data, extraction_type, content_type)
 
         raise ValueError(f"Unsupported content type for extraction: {content_type}")
 
     # --------------------------------------------------------------------------
 
-    async def _extract_from_csv(self, file_data: bytes, extraction_type: str) -> List[dict]:
-        """Parse CSV rows and map to the expected schema."""
-        rows   = []
-        reader = csv.DictReader(io.StringIO(file_data.decode("utf-8")))
+    async def _extract_from_csv(self, file_data: bytes, content_type: str, extraction_type: str) -> List[dict]:
+        """Parse CSV or XLSX rows and map to the expected schema."""
+        if "spreadsheetml" in content_type:
+            import openpyxl
+            wb = openpyxl.load_workbook(io.BytesIO(file_data))
+            ws = wb.active
+            headers = [cell.value for cell in next(ws.iter_rows(max_row=1))]
+            reader = [
+            dict(zip(headers, [cell.value for cell in row]))
+            for row in ws.iter_rows(min_row=2)
+            ]
+        else:
+            reader = list(csv.DictReader(io.StringIO(file_data.decode("utf-8"))))
 
+        rows = []
         for i, row in enumerate(reader, start=1):
             if extraction_type == "functions":
                 rows.append({
-                    "ref_id":      row.get("ID", f"F{i}"),
-                    "name":        row.get("Function", row.get("Name", "")),
-                    "description": row.get("Description", ""),
-                    "source":      "csv",
+                "ref_id":      row.get("ID") or f"F{i}",
+                "name":        row.get("Function") or row.get("Name") or "",
+                "description": row.get("Description") or "",
+                "source":      "csv",
                 })
             else:
                 rows.append({
-                    "ref_id":     row.get("ID", f"OS{i}"),
-                    "name":       row.get("Scenario", row.get("Name", "")),
-                    "conditions": row.get("Conditions", ""),
-                    "source":     "csv",
+                    "operating_scenario_id": row.get("operating_scenario_id") or row.get("ID") or f"OS{i}",
+                    "type":                  row.get("type") or row.get("Type") or "",
+                    "scenario":              row.get("scenario") or row.get("Scenario") or row.get("Name") or "",
+                    "exposure":              row.get("exposure") or row.get("Exposure") or "E1",
+                    "exposure_rationale":    row.get("exposure_rationale") or row.get("Exposure Rationale") or "",
+                    "source":                "csv",
                 })
 
-        logger.info(f"[EXTRACTION] CSV extracted {len(rows)} {extraction_type}")
+        logger.info(f"[EXTRACTION] CSV/XLSX extracted {len(rows)} {extraction_type}")
         return rows
 
-    async def _extract_from_image(self, file_data: bytes, extraction_type: str) -> List[dict]:
+    async def _extract_from_image(self, file_data: bytes, extraction_type: str, content_type: str) -> List[dict]:
         """
         Use LLM to extract structured rows from an image or scanned PDF.
 
@@ -80,11 +92,11 @@ class ExtractionService:
         matching the functions or scenarios schema.
         """
 
-        client = anthropic.Anthropic(api_key=settings.ANTHROPIC_API_KEY)
+        client = anthropic.AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
 
         prompt = self._build_extraction_prompt(extraction_type)
 
-        message = client.messages.create(
+        message = await client.messages.create(
             model=settings.LLM_MODEL,
             max_tokens=2000,
             messages=[{
@@ -94,7 +106,7 @@ class ExtractionService:
                         "type":   "image",
                         "source": {
                             "type":       "base64",
-                            "media_type": "image/png",
+                            "media_type": content_type,
                             "data":       base64.standard_b64encode(file_data).decode("utf-8"),
                         },
                     },
@@ -132,9 +144,10 @@ class ExtractionService:
                 "Number the ref_ids sequentially starting from F1."
             )
         return (
-            "Extract all operating scenarios from this image. "
-            "Return ONLY a JSON array with no markdown, no explanation. "
-            "Each object must have exactly these keys: "
-            '{"ref_id": "OS1", "name": "...", "conditions": "..."}. '
-            "Number the ref_ids sequentially starting from OS1."
-        )
+                "Extract all operating scenarios from this image. "
+                "Return ONLY a JSON array with no markdown, no explanation. "
+                "Each object must have exactly these keys: "
+                '{"operating_scenario_id": "OS1", "type": "...", "scenario": "...", "exposure": "E0|E1|E2|E3|E4", "exposure_rationale": "..."}. '
+                "exposure must be one of E0, E1, E2, E3, E4 based on context. "
+                "Number the operating_scenario_ids sequentially starting from OS1."
+            )

@@ -58,3 +58,21 @@ async def approve_gate_endpoint(
         result["stage_1_complete"] = True
 
     return result
+
+@router.delete("/{doc_id}/gates/{gate_num}/approve")
+async def unapprove_gate_endpoint(
+    doc_id:   str,
+    gate_num: int,
+    user_id:  str                  = Depends(get_mongo_user_id),
+    db:       AsyncIOMotorDatabase = Depends(get_db),
+):
+    if gate_num not in (1, 2, 3, 4, 5):
+        raise HTTPException(status_code=400, detail="gate_num must be 1–5")
+
+    from app.services.approval import unapprove_gate
+    try:
+        result = await unapprove_gate(db=db, doc_id=doc_id, gate_num=gate_num)
+    except ValueError as e:
+        raise HTTPException(status_code=409, detail=str(e))
+
+    return result

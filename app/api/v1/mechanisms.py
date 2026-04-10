@@ -44,17 +44,24 @@ async def list_mechanisms(
     user_id: str                  = Depends(get_mongo_user_id),
     db:      AsyncIOMotorDatabase = Depends(get_db),
 ):
-    """List all mechanisms grouped by safety goal."""
-    goals = await db.safety_goals.find({"doc_id": doc_id}).to_list(length=200)
-    result = []
+    """List all mechanisms grouped by safety goal — active HARA link only."""
+    active_link = await db.analysis_links.find_one(
+        {"doc_id": doc_id, "type": "hara", "is_active": True}
+    )
+    if not active_link:
+        return {"goals": []}
+
+    link_id = str(active_link["_id"])
+    goals   = await db.safety_goals.find({"doc_id": doc_id, "link_id": link_id}).to_list(length=200)
+    result  = []
 
     for goal in goals:
-        goal_id   = str(goal["_id"])
-        mechs     = await db.mechanisms.find({"goal_id": goal_id}).to_list(length=50)
+        goal_id  = str(goal["_id"])
+        mechs    = await db.mechanisms.find({"goal_id": goal_id}).to_list(length=50)
         for m in mechs:
             m["_id"] = str(m["_id"])
 
-        goal["_id"]      = goal_id
+        goal["_id"]        = goal_id
         goal["mechanisms"] = mechs
         result.append(goal)
 
@@ -244,3 +251,110 @@ async def select_mechanism(
     if result.matched_count == 0:
         raise HTTPException(status_code=404, detail="Mechanism not found")
     return {"success": True, "selected": body.selected}
+
+@router.post("/{doc_id}/mechanisms/generate-all")
+async def generate_for_all_goals(
+    doc_id:           str,
+    background_tasks: BackgroundTasks,
+    user_id:          str                  = Depends(get_mongo_user_id),
+    db:               AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Trigger AI mechanism generation for all safety goals at once."""
+    active_link = await db.analysis_links.find_one(
+        {"doc_id": doc_id, "type": "hara", "is_active": True}
+    )
+    if not active_link:
+        raise HTTPException(status_code=404, detail="No active HARA link found")
+
+    link_id = str(active_link["_id"])
+    goals   = await db.safety_goals.find({"doc_id": doc_id, "link_id": link_id}).to_list(length=200)
+
+    if not goals:
+        raise HTTPException(status_code=404, detail="No safety goals found")
+
+    doc = await db.requirement_docs.find_one({"_id": ObjectId(doc_id)})
+    if not doc:
+        raise HTTPException(status_code=404, detail="Document not found")
+
+    job = {
+        "doc_id":     doc_id,
+        "type":       "mechanisms_all",
+        "status":     "pending",
+        "result":     [],
+        "error":      None,
+        "created_at": datetime.utcnow(),
+        "updated_at": datetime.utcnow(),
+    }
+    result = await db.generation_jobs.insert_one(job)
+    job_id = str(result.inserted_id)
+
+    background_tasks.add_task(
+        _run_generation_all,
+        db=db,
+        job_id=job_id,
+        doc_id=doc_id,
+        goals=goals,
+        item_name=doc["item_def"].get("name", ""),
+    )
+
+    return {"job_id": job_id, "status": "pending"}
+
+
+async def _run_generation_all(db, job_id: str, doc_id: str, goals: list, item_name: str):
+    """Generate mechanisms for all goals in parallel."""
+    try:
+        async def _generate_for_goal(goal: dict) -> list:
+            goal_id = str(goal["_id"])
+            # Skip if mechanisms already exist
+            existing = await db.mechanisms.count_documents({"goal_id": goal_id})
+            if existing > 0:
+                return []
+            try:
+                mechanisms = await generate_mechanisms(
+                    safety_goal=goal.get("safety_goal", ""),
+                    asil=goal.get("asil", ""),
+                    safe_state=goal.get("safe_state", ""),
+                    hazardous_event=goal.get("hazardous_event", ""),
+                    item_name=item_name,
+                )
+                now      = datetime.utcnow()
+                inserted = []
+                for mech in mechanisms:
+                    doc = {
+                        "doc_id":      doc_id,
+                        "goal_id":     goal_id,
+                        "name":        mech["name"],
+                        "description": mech.get("description", ""),
+                        "source":      "ai",
+                        "selected":    False,
+                        "created_at":  now,
+                        "updated_at":  now,
+                    }
+                    r = await db.mechanisms.insert_one(doc)
+                    doc["_id"] = str(r.inserted_id)
+                    inserted.append(doc)
+                return inserted
+            except Exception as e:
+                logger.warning(f"[MECHANISMS] Failed for goal {goal_id}: {e}")
+                return []
+
+        import asyncio
+        results  = await asyncio.gather(*[_generate_for_goal(g) for g in goals])
+        all_mechs = [m for group in results for m in group]
+
+        await db.generation_jobs.update_one(
+            {"_id": ObjectId(job_id)},
+            {"$set": {
+                "status":     "complete",
+                "result":     all_mechs,
+                "updated_at": datetime.utcnow(),
+            }}
+        )
+        logger.info(f"[MECHANISMS] Generated {len(all_mechs)} mechanisms across {len(goals)} goals")
+
+    except Exception as e:
+        logger.error(f"[MECHANISMS] Bulk generation failed for job {job_id}: {e}")
+        await db.generation_jobs.update_one(
+            {"_id": ObjectId(job_id)},
+            {"$set": {"status": "failed", "error": str(e), "updated_at": datetime.utcnow()}}
+        )

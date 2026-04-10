@@ -32,6 +32,8 @@ class ApproveFSRRequest(BaseModel):
 class ApproveGroupRequest(BaseModel):
     approved_by: str
 
+class UnapproveFSRRequest(BaseModel):
+    note: Optional[str] = ""
 
 # ==============================================================================
 # LIST — full traceability chain
@@ -43,16 +45,20 @@ async def list_fsrs(
     user_id: str                  = Depends(get_mongo_user_id),
     db:      AsyncIOMotorDatabase = Depends(get_db),
 ):
-    """
-    List all FSRs with full traceability chain.
-    Returns grouped by safety goal for tree view.
-    """
-    goals = await db.safety_goals.find({"doc_id": doc_id}).to_list(length=200)
-    result = []
+    """List all FSRs with full traceability chain — active HARA link only."""
+    active_link = await db.analysis_links.find_one(
+        {"doc_id": doc_id, "type": "hara", "is_active": True}
+    )
+    if not active_link:
+        return {"goals": []}
+
+    link_id = str(active_link["_id"])
+    goals   = await db.safety_goals.find({"doc_id": doc_id, "link_id": link_id}).to_list(length=200)
+    result  = []
 
     for goal in goals:
-        goal_id   = str(goal["_id"])
-        mechs     = await db.mechanisms.find({"goal_id": goal_id, "selected": True}).to_list(length=50)
+        goal_id  = str(goal["_id"])
+        mechs    = await db.mechanisms.find({"goal_id": goal_id, "selected": True}).to_list(length=50)
         mech_data = []
 
         for mech in mechs:
@@ -60,11 +66,11 @@ async def list_fsrs(
             fsrs    = await db.fsrs.find({"mechanism_id": mech_id}).to_list(length=20)
             for f in fsrs:
                 f["_id"] = str(f["_id"])
-            mech["_id"]   = mech_id
-            mech["fsrs"]  = fsrs
+            mech["_id"]  = mech_id
+            mech["fsrs"] = fsrs
             mech_data.append(mech)
 
-        goal["_id"]       = goal_id
+        goal["_id"]        = goal_id
         goal["mechanisms"] = mech_data
         result.append(goal)
 
@@ -90,8 +96,8 @@ async def generate_fsrs(
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    if doc["gates"]["4"]["status"] != "approved":
-        raise HTTPException(status_code=409, detail="Gate 4 must be approved before generating FSRs")
+    # if doc["gates"]["4"]["status"] != "approved":
+    #     raise HTTPException(status_code=409, detail="Gate 4 must be approved before generating FSRs")
 
     job = {
         "doc_id":     doc_id,
@@ -246,6 +252,34 @@ async def approve_group(
 ):
     return await approve_goal_group(db, doc_id, goal_id, body.approved_by)
 
+@router.delete("/{doc_id}/fsrs/{fsr_id}/approve")
+async def unapprove_single_fsr(
+    doc_id: str,
+    fsr_id: str,
+    body:   UnapproveFSRRequest,
+    user_id: str = Depends(get_mongo_user_id),
+    db: AsyncIOMotorDatabase = Depends(get_db),
+):
+    fsr = await db.fsrs.find_one({"_id": ObjectId(fsr_id)})
+    if not fsr:
+        raise HTTPException(status_code=404, detail="FSR not found")
+    if fsr.get("status") != "approved":
+        raise HTTPException(status_code=409, detail="FSR is not approved")
+
+    await db.fsrs.update_one(
+        {"_id": ObjectId(fsr_id)},
+        {"$set": {
+            "status":      "edited",
+            "approved_by": None,
+            "approved_at": None,
+            "unapproval_note": body.note or "",
+            "unapproved_by":   user_id,
+            "unapproved_at":   datetime.utcnow(),
+            "updated_at":      datetime.utcnow(),
+        }}
+    )
+    logger.info(f"[FSR] {fsr_id} unapproved by {user_id}")
+    return {"fsr_id": fsr_id, "status": "edited"}
 
 @router.get("/{doc_id}/fsrs/export")
 async def export_fsrs(

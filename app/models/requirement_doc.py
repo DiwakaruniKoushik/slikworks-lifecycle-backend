@@ -2,7 +2,7 @@
 
 from pydantic import BaseModel, Field, ConfigDict
 from pydantic_core import core_schema
-from typing import Optional, Any, List
+from typing import Optional, Any, List, Literal
 from datetime import datetime
 from bson import ObjectId
 
@@ -56,10 +56,13 @@ class FunctionItem(BaseModel):
     source: str = "manual"   # manual | csv | image | hazop
     
 class OperatingScenario(BaseModel):
-    ref_id: str
-    name: str
-    conditions: Optional[str] = ""
-    source: str = "manual"
+    operating_scenario_id: str
+    type: str
+    scenario: str
+    exposure: Literal["E0", "E1", "E2", "E3", "E4"]
+    exposure_rational: str
+    image: Optional[str] = None # base64 or URL, uploaded later
+    source: str = "manual" # manual | csv | image | hazop
     
 class HazardItem(BaseModel):
     ref_id: str
@@ -69,7 +72,7 @@ class ItemDef(BaseModel):
     name: str = ""
     description: str = ""
     functions: List[FunctionItem] = Field(default_factory=list)
-    scenarios: List[OperatingScenario] = Field(default_factroy=list)
+    scenarios: List[OperatingScenario] = Field(default_factory=list)
     hazards: List[HazardItem] = Field(default_factory=list)
     arch_file_id: Optional[str] = None
     
