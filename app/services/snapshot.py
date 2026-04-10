@@ -168,6 +168,7 @@ async def store_safety_goals_from_hara(
             "safety_goal":           goal_data["safety_goal"],
             "safe_state":            goal_data["safe_state"],
             "is_generated":          goal_data["is_generated"],
+            "ftti":                  None,
             "hazard_scenario_pairs": goal_data["hazard_scenario_pairs"],
             # Keep first pair's fields at top level for backwards compat
             "hazard_id":       goal_data["hazard_scenario_pairs"][0]["hazard_id"],
@@ -262,7 +263,7 @@ async def store_hara_snapshot(
     Enrichments applied:
     - Mappings: hazard name + scenario description resolved from lookup maps.
                 Deleted scenarios (not in scenario_map) are filtered out.
-    - Risk assessments: scenarioRef resolved from MongoDB _id → human-readable OS ID.
+    - Risk assessments: scenarioRef resolved from MongoDB _id to human-readable OS ID.
     """
     if not isinstance(payload, dict):
         logger.warning(f"[SNAPSHOT] Unexpected HARA payload type for link {link_id}")
@@ -298,7 +299,6 @@ async def store_hara_snapshot(
         for sid in m.get("operatingScenarioIds", []):
             sc = scenario_map.get(sid)
             if not sc:
-                # Scenario was deleted — skip it
                 continue
             enriched_os.append({
                 "scenarioId":  sid,

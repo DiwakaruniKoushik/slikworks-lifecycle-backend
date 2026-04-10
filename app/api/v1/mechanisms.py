@@ -1,4 +1,4 @@
-# app/api/v1/mechanisms.py — Step 4
+# app/api/v1/mechanisms.py
 
 from fastapi import APIRouter, Depends, HTTPException, BackgroundTasks
 from motor.motor_asyncio import AsyncIOMotorDatabase
@@ -32,6 +32,10 @@ class UpdateMechanismRequest(BaseModel):
 
 class SelectMechanismRequest(BaseModel):
     selected: bool
+
+
+class UpdateGoalFttiRequest(BaseModel):
+    ftti: Optional[str] = None
 
 
 # ==============================================================================
@@ -69,6 +73,28 @@ async def list_mechanisms(
 
 
 # ==============================================================================
+# UPDATE FTTI PER GOAL
+# ==============================================================================
+
+@router.patch("/{doc_id}/goals/{goal_id}/ftti")
+async def update_goal_ftti(
+    doc_id:  str,
+    goal_id: str,
+    body:    UpdateGoalFttiRequest,
+    user_id: str                  = Depends(get_mongo_user_id),
+    db:      AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Set or clear the FTTI for a safety goal."""
+    result = await db.safety_goals.update_one(
+        {"_id": ObjectId(goal_id)},
+        {"$set": {"ftti": body.ftti, "updated_at": datetime.utcnow()}}
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Safety goal not found")
+    return {"success": True, "ftti": body.ftti}
+
+
+# ==============================================================================
 # GENERATE (async — returns immediately, generation runs in background)
 # ==============================================================================
 
@@ -92,13 +118,12 @@ async def generate_for_goal(
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    # Create a job record
     job = {
-        "doc_id":   doc_id,
-        "goal_id":  body.goal_id,
-        "status":   "pending",
-        "result":   [],
-        "error":    None,
+        "doc_id":     doc_id,
+        "goal_id":    body.goal_id,
+        "status":     "pending",
+        "result":     [],
+        "error":      None,
         "created_at": datetime.utcnow(),
         "updated_at": datetime.utcnow(),
     }
@@ -126,11 +151,12 @@ async def _run_generation(db, job_id: str, doc_id: str, goal: dict, item_name: s
             safe_state=goal.get("safe_state", ""),
             hazardous_event=goal.get("hazardous_event", ""),
             item_name=item_name,
+            ftti=goal.get("ftti") or "Not specified",
         )
 
-        now       = datetime.utcnow()
-        goal_id   = str(goal["_id"])
-        inserted  = []
+        now      = datetime.utcnow()
+        goal_id  = str(goal["_id"])
+        inserted = []
 
         for mech in mechanisms:
             doc = {
@@ -252,6 +278,7 @@ async def select_mechanism(
         raise HTTPException(status_code=404, detail="Mechanism not found")
     return {"success": True, "selected": body.selected}
 
+
 @router.post("/{doc_id}/mechanisms/generate-all")
 async def generate_for_all_goals(
     doc_id:           str,
@@ -305,7 +332,6 @@ async def _run_generation_all(db, job_id: str, doc_id: str, goals: list, item_na
     try:
         async def _generate_for_goal(goal: dict) -> list:
             goal_id = str(goal["_id"])
-            # Skip if mechanisms already exist
             existing = await db.mechanisms.count_documents({"goal_id": goal_id})
             if existing > 0:
                 return []
@@ -316,6 +342,7 @@ async def _run_generation_all(db, job_id: str, doc_id: str, goals: list, item_na
                     safe_state=goal.get("safe_state", ""),
                     hazardous_event=goal.get("hazardous_event", ""),
                     item_name=item_name,
+                    ftti=goal.get("ftti") or "Not specified",
                 )
                 now      = datetime.utcnow()
                 inserted = []
@@ -339,7 +366,7 @@ async def _run_generation_all(db, job_id: str, doc_id: str, goals: list, item_na
                 return []
 
         import asyncio
-        results  = await asyncio.gather(*[_generate_for_goal(g) for g in goals])
+        results   = await asyncio.gather(*[_generate_for_goal(g) for g in goals])
         all_mechs = [m for group in results for m in group]
 
         await db.generation_jobs.update_one(

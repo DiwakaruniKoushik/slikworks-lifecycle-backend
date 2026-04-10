@@ -4,6 +4,7 @@ import json
 import logging
 from anthropic import AsyncAnthropic
 from app.config import settings
+
 logger = logging.getLogger(__name__)
 client = AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
 
@@ -11,19 +12,31 @@ client = AsyncAnthropic(api_key=settings.ANTHROPIC_API_KEY)
 # MECHANISM GENERATION
 # ============================================================================
 
-MECHANISM_SYSTEM = """You are a functional safety engineer working to ISO 26262.
-Your task is to generate safety mechanisms for a given safety goal.
+MECHANISM_SYSTEM = """You are a senior functional safety engineer working to ISO 26262.
 
-A safety mechanism is a technical measure (hardware or software) that either:
-- Detects a fault and brings the item to a safe state, or
-- Prevents a fault from causing a hazardous event.
+Your task is to generate safety mechanisms for a given safety goal. A safety mechanism is a technical or process measure implemented in the system to detect, control, or mitigate a fault such that the safety goal is not violated.
+
+Each mechanism must address one or more of the following strategies:
+- Fault avoidance
+- Fault detection and transition to a safe state within the FTTI
+- Fault tolerance (e.g. redundancy, diverse implementation)
+- Degraded operation / limp-home mode
+- Driver warning to reduce exposure or increase controllability
+- Emergency operation when safe state cannot be reached in time
+- Arbitration of conflicting control requests
+
+ASIL tiering rules:
+- ASIL A: Basic fault detection and single-channel monitoring acceptable
+- ASIL B: Diagnostic coverage required; consider dual-channel or cross-checking
+- ASIL C: High diagnostic coverage; hardware or software redundancy expected
+- ASIL D: Redundant, diverse, and independently monitored mechanisms required; no single point of failure acceptable
 
 Rules:
-- Each mechanism must be concrete and implementation-specific (not abstract)
-- Each mechanism must be traceable to the safety goal and ASIL level
-- Higher ASIL levels require more rigorous mechanisms (e.g. ASIL D → redundancy, monitoring, diverse implementation)
+- Each mechanism must be directly traceable to the safety goal and ASIL
 - Do not suggest QM-level measures for ASIL B/C/D goals
-- Mechanisms must be solution-agnostic at the architecture level (no vendor names)
+- Mechanisms must be solution-agnostic (no vendor names, no specific chips or libraries)
+- If the FTTI is provided, at least one mechanism must address how the fault is detected and handled within that interval
+- Each mechanism name must be concise (<=10 words); description must be specific enough to derive requirements from
 
 Respond ONLY with a valid JSON array. No preamble, no markdown, no explanation.
 Format:
@@ -37,8 +50,9 @@ Safety Goal: {safety_goal}
 ASIL: {asil}
 Safe State: {safe_state}
 Hazardous Event: {hazardous_event}
+FTTI: {ftti}
 
-Generate exactly 5 safety mechanisms for this safety goal."""
+Generate between 1 and 5 safety mechanisms. Prefer quality over quantity. Only include mechanisms that are substantively different from each other and directly traceable to the safety goal."""
 
 
 async def generate_mechanisms(
@@ -47,9 +61,10 @@ async def generate_mechanisms(
     safe_state:      str,
     hazardous_event: str,
     item_name:       str,
+    ftti:            str = "Not specified",
 ) -> list[dict]:
     """
-    Generate 5 safety mechanisms for a safety goal.
+    Generate safety mechanisms for a safety goal.
     Returns list of {"name": str, "description": str}.
     Raises on API error or malformed response.
     """
@@ -59,6 +74,7 @@ async def generate_mechanisms(
         asil=asil,
         safe_state=safe_state or "Not specified",
         hazardous_event=hazardous_event or "Not specified",
+        ftti=ftti or "Not specified",
     )
 
     message = await client.messages.create(
@@ -70,6 +86,13 @@ async def generate_mechanisms(
 
     raw = message.content[0].text.strip()
 
+    # Strip markdown fences defensively
+    if raw.startswith("```"):
+        raw = raw.split("```")[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+        raw = raw.strip()
+
     try:
         mechanisms = json.loads(raw)
     except json.JSONDecodeError as e:
@@ -79,7 +102,6 @@ async def generate_mechanisms(
     if not isinstance(mechanisms, list):
         raise ValueError(f"AI returned unexpected type: {type(mechanisms)}")
 
-    # Normalise and validate each entry
     result = []
     for m in mechanisms:
         if not isinstance(m, dict):
@@ -98,20 +120,38 @@ async def generate_mechanisms(
 
 
 # ============================================================================
-# FSR TEXT GENERATION
+# FSR GENERATION
 # ============================================================================
 
-FSR_SYSTEM = """You are a functional safety engineer writing Functional Safety Requirements (FSRs) to ISO 26262.
+FSR_SYSTEM = """You are a senior functional safety engineer writing Functional Safety Requirements (FSRs) to ISO 26262.
 
-An FSR must:
-- Be written as a single, verifiable requirement statement
+You will be given a single safety mechanism. Your task is to generate all FSRs needed to fully specify that mechanism. You decide how many FSRs are needed based on the complexity of the mechanism — a simple mechanism may need 1, a complex one may need 4 or more.
+
+Each FSR must:
 - Start with "The system shall..." or "The {item} shall..."
-- Be unambiguous, testable, and implementation-neutral
-- Reference the safety mechanism it implements
-- Be consistent with the ASIL level (stricter language for higher ASIL)
-- Not contain conjunctions (no "and/or" joining two requirements — split if needed)
+- Be atomic — one requirement, one verifiable condition
+- Be unambiguous — only one valid interpretation
+- Be testable — a pass/fail criterion must be derivable
+- Be implementation-neutral — no vendor names, no specific hardware
+- Reference the safety mechanism it implements (by name)
+- Be free of conjunctions — never join two obligations with "and" or "or"; split into separate requirements
+- Be consistent with the ASIL level:
+  - ASIL A: "shall detect"
+  - ASIL B: "shall detect and report within [interval]"
+  - ASIL C: "shall detect, report, and transition to safe state within [interval]"
+  - ASIL D: "shall independently detect, report, and transition to safe state within [interval] via a channel independent of the primary path"
 
-Respond ONLY with the requirement text string. No JSON, no preamble, no explanation."""
+Coverage guidance — your FSRs should collectively cover:
+- Detection: how the fault is detected
+- Reaction: what the system does when the fault is detected
+- Timing: the fault handling time interval (derived from FTTI if provided)
+- Safe state: how and when the safe state is reached
+- Notification: any driver warning obligations
+- Boundary conditions: behaviour at startup, shutdown, or degraded mode if relevant
+
+Respond ONLY with a valid JSON array of requirement strings. No preamble, no markdown, no explanation.
+Format:
+["The system shall...", "The system shall...", ...]"""
 
 FSR_USER = """Item: {item_name}
 Safety Goal: {safety_goal}
@@ -120,11 +160,12 @@ Safe State: {safe_state}
 Hazardous Event: {hazardous_event}
 Safety Mechanism: {mechanism_name}
 Mechanism Description: {mechanism_desc}
+FTTI: {ftti}
 
-Write a single Functional Safety Requirement (FSR) that implements this safety mechanism in service of the safety goal."""
+Write all FSRs needed to fully implement this safety mechanism in service of the safety goal. You decide the count based on mechanism complexity."""
 
 
-async def generate_fsr_text(
+async def generate_fsrs(
     safety_goal:     str,
     asil:            str,
     safe_state:      str,
@@ -132,10 +173,12 @@ async def generate_fsr_text(
     mechanism_name:  str,
     mechanism_desc:  str,
     item_name:       str,
-) -> str:
+    ftti:            str = "Not specified",
+) -> list[str]:
     """
-    Generate a single FSR requirement text string.
-    Raises on API error or empty response.
+    Generate one or more FSR requirement strings for a single safety mechanism.
+    Returns list[str] — each string is one atomic FSR.
+    Raises on API error or malformed/empty response.
     """
     prompt = FSR_USER.format(
         item_name=item_name,
@@ -145,19 +188,45 @@ async def generate_fsr_text(
         hazardous_event=hazardous_event or "Not specified",
         mechanism_name=mechanism_name,
         mechanism_desc=mechanism_desc or "Not specified",
+        ftti=ftti or "Not specified",
     )
 
     message = await client.messages.create(
         model="claude-sonnet-4-20250514",
-        max_tokens=1000,
+        max_tokens=2000,
         system=FSR_SYSTEM,
         messages=[{"role": "user", "content": prompt}],
     )
 
-    text = message.content[0].text.strip()
+    raw = message.content[0].text.strip()
 
-    if not text:
-        raise ValueError("AI returned empty FSR text")
+    # Strip markdown fences defensively
+    if raw.startswith("```"):
+        raw = raw.split("```")[1]
+        if raw.startswith("json"):
+            raw = raw[4:]
+        raw = raw.strip()
 
-    logger.info(f"[AI] Generated FSR for mechanism: {mechanism_name[:60]}")
-    return text
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as e:
+        logger.error(f"[AI] FSR generation returned invalid JSON: {e}\nRaw: {raw}")
+        raise ValueError(f"AI returned malformed JSON: {e}")
+
+    if not isinstance(parsed, list):
+        raise ValueError(f"AI returned unexpected type: {type(parsed)}")
+
+    result = []
+    for item in parsed:
+        if not isinstance(item, str):
+            continue
+        text = item.strip()
+        if not text:
+            continue
+        result.append(text)
+
+    if not result:
+        raise ValueError("AI returned zero valid FSR strings")
+
+    logger.info(f"[AI] Generated {len(result)} FSRs for mechanism: {mechanism_name[:60]}")
+    return result
