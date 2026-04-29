@@ -37,6 +37,7 @@ Rules:
 - Mechanisms must be solution-agnostic (no vendor names, no specific chips or libraries)
 - If the FTTI is provided, at least one mechanism must address how the fault is detected and handled within that interval
 - Each mechanism name must be concise (<=10 words); description must be specific enough to derive requirements from
+- If an architecture diagram is provided, reference specific architectural elements (ECUs, modules, channels, interfaces) in the mechanism descriptions where applicable — this improves traceability to the system design
 
 Respond ONLY with a valid JSON array. No preamble, no markdown, no explanation.
 Format:
@@ -54,21 +55,36 @@ FTTI: {ftti}
 
 Generate between 1 and 5 safety mechanisms. Prefer quality over quantity. Only include mechanisms that are substantively different from each other and directly traceable to the safety goal."""
 
+MECHANISM_USER_WITH_DIAGRAM = """Item: {item_name}
+Safety Goal: {safety_goal}
+ASIL: {asil}
+Safe State: {safe_state}
+Hazardous Event: {hazardous_event}
+FTTI: {ftti}
+
+The architecture diagram above shows the system architecture. Where applicable, reference specific architectural elements (ECUs, modules, channels, buses, interfaces) in the mechanism descriptions to improve traceability.
+
+Generate between 1 and 5 safety mechanisms. Prefer quality over quantity. Only include mechanisms that are substantively different from each other and directly traceable to the safety goal."""
+
 
 async def generate_mechanisms(
-    safety_goal:     str,
-    asil:            str,
-    safe_state:      str,
-    hazardous_event: str,
-    item_name:       str,
-    ftti:            str = "Not specified",
+    safety_goal:               str,
+    asil:                      str,
+    safe_state:                str,
+    hazardous_event:           str,
+    item_name:                 str,
+    ftti:                      str = "Not specified",
+    arch_diagram_b64:          str | None = None,
+    arch_diagram_media_type:   str = "image/png",
 ) -> list[dict]:
     """
     Generate safety mechanisms for a safety goal.
+    If arch_diagram_b64 is provided the call is multimodal — the image is sent
+    alongside the prompt so Claude can reference architectural elements.
     Returns list of {"name": str, "description": str}.
-    Raises on API error or malformed response.
     """
-    prompt = MECHANISM_USER.format(
+    template = MECHANISM_USER_WITH_DIAGRAM if arch_diagram_b64 else MECHANISM_USER
+    text_prompt = template.format(
         item_name=item_name,
         safety_goal=safety_goal,
         asil=asil,
@@ -77,11 +93,31 @@ async def generate_mechanisms(
         ftti=ftti or "Not specified",
     )
 
+    if arch_diagram_b64:
+        # Strip data-URL prefix if present (e.g. "data:image/png;base64,...")
+        b64_data = arch_diagram_b64
+        if "," in b64_data:
+            b64_data = b64_data.split(",", 1)[1]
+
+        content: list = [
+            {
+                "type": "image",
+                "source": {
+                    "type":       "base64",
+                    "media_type": arch_diagram_media_type,
+                    "data":       b64_data,
+                },
+            },
+            {"type": "text", "text": text_prompt},
+        ]
+    else:
+        content = text_prompt  # type: ignore[assignment]
+
     message = await client.messages.create(
         model="claude-sonnet-4-20250514",
         max_tokens=1000,
         system=MECHANISM_SYSTEM,
-        messages=[{"role": "user", "content": prompt}],
+        messages=[{"role": "user", "content": content}],
     )
 
     raw = message.content[0].text.strip()
@@ -115,7 +151,8 @@ async def generate_mechanisms(
     if not result:
         raise ValueError("AI returned zero valid mechanisms")
 
-    logger.info(f"[AI] Generated {len(result)} mechanisms for goal: {safety_goal[:60]}")
+    logger.info(f"[AI] Generated {len(result)} mechanisms for goal: {safety_goal[:60]}"
+                + (" (with arch diagram)" if arch_diagram_b64 else ""))
     return result
 
 
@@ -178,7 +215,6 @@ async def generate_fsrs(
     """
     Generate one or more FSR requirement strings for a single safety mechanism.
     Returns list[str] — each string is one atomic FSR.
-    Raises on API error or malformed/empty response.
     """
     prompt = FSR_USER.format(
         item_name=item_name,

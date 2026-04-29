@@ -38,6 +38,35 @@ class UnapproveFSRRequest(BaseModel):
 
 
 # ==============================================================================
+# HELPERS
+# ==============================================================================
+
+async def _load_all_goals_for_fsr(
+    db: AsyncIOMotorDatabase, doc_id: str
+) -> list[dict]:
+    """
+    Return HARA-linked goals (active link only) + manual goals, merged.
+    Mirrors the same helper in mechanisms.py — both endpoints must see
+    the same goal universe.
+    """
+    hara_goals: list[dict] = []
+    active_link = await db.analysis_links.find_one(
+        {"doc_id": doc_id, "type": "hara", "is_active": True}
+    )
+    if active_link:
+        link_id    = str(active_link["_id"])
+        hara_goals = await db.safety_goals.find(
+            {"doc_id": doc_id, "link_id": link_id}
+        ).to_list(length=200)
+
+    manual_goals = await db.safety_goals.find(
+        {"doc_id": doc_id, "source": "manual"}
+    ).to_list(length=200)
+
+    return hara_goals + manual_goals
+
+
+# ==============================================================================
 # LIST — full traceability chain
 # ==============================================================================
 
@@ -47,16 +76,13 @@ async def list_fsrs(
     user_id: str                  = Depends(get_mongo_user_id),
     db:      AsyncIOMotorDatabase = Depends(get_db),
 ):
-    """List all FSRs with full traceability chain — active HARA link only."""
-    active_link = await db.analysis_links.find_one(
-        {"doc_id": doc_id, "type": "hara", "is_active": True}
-    )
-    if not active_link:
-        return {"goals": []}
-
-    link_id = str(active_link["_id"])
-    goals   = await db.safety_goals.find({"doc_id": doc_id, "link_id": link_id}).to_list(length=200)
-    result  = []
+    """
+    List all FSRs with full traceability chain.
+    Returns both HARA-linked goals and manually created goals.
+    Works even when no HARA link exists.
+    """
+    goals  = await _load_all_goals_for_fsr(db, doc_id)
+    result = []
 
     for goal in goals:
         goal_id  = str(goal["_id"])
@@ -90,10 +116,7 @@ async def generate_fsrs_endpoint(
     user_id:          str                  = Depends(get_mongo_user_id),
     db:               AsyncIOMotorDatabase = Depends(get_db),
 ):
-    """
-    Generate FSRs for all selected mechanisms across all goals.
-    1 mechanism = N FSRs (Claude decides count). Runs in background.
-    """
+    """Generate FSRs for all selected mechanisms. 1 mechanism = N FSRs. Runs in background."""
     doc = await db.requirement_docs.find_one({"_id": ObjectId(doc_id)})
     if not doc:
         raise HTTPException(status_code=404, detail="Document not found")
@@ -122,13 +145,16 @@ async def generate_fsrs_endpoint(
 
 
 async def _run_fsr_generation(db, job_id: str, doc_id: str, item_name: str):
-    """Generate N FSRs per selected mechanism, one FSR doc per string returned."""
+    """
+    Generate N FSRs per selected mechanism.
+    Queries all goals for the doc (no link_id filter) so manual goals
+    are already included — this was correct before and remains correct.
+    """
     try:
         goals = await db.safety_goals.find({"doc_id": doc_id}).to_list(length=200)
         count = 0
         now   = datetime.utcnow()
 
-        # Build FSR ref counter from existing FSRs
         existing_count = await db.fsrs.count_documents({"doc_id": doc_id})
         fsr_counter    = existing_count + 1
 
@@ -138,9 +164,7 @@ async def _run_fsr_generation(db, job_id: str, doc_id: str, item_name: str):
             selected = await db.mechanisms.find({"goal_id": goal_id, "selected": True}).to_list(length=50)
 
             for mech in selected:
-                mech_id = str(mech["_id"])
-
-                # Skip if FSRs already exist for this mechanism
+                mech_id  = str(mech["_id"])
                 existing = await db.fsrs.find_one({"goal_id": goal_id, "mechanism_id": mech_id})
                 if existing:
                     continue
@@ -158,26 +182,25 @@ async def _run_fsr_generation(db, job_id: str, doc_id: str, item_name: str):
 
                 for req_text in req_texts:
                     fsr_doc = {
-                        "doc_id":       doc_id,
-                        "goal_id":      goal_id,
-                        "mechanism_id": mech_id,
-                        "ref_id":       f"FSR-{fsr_counter:02d}",
+                        "doc_id":        doc_id,
+                        "goal_id":       goal_id,
+                        "mechanism_id":  mech_id,
+                        "ref_id":        f"FSR-{fsr_counter:02d}",
                         "function_ref":  None,
                         "hazard_ref":    goal.get("hazardous_event"),
                         "scenario_ref":  goal.get("scenario_id"),
                         "goal_ref":      f"{goal.get('safety_goal_id', '')} {goal.get('asil', '')}".strip(),
                         "mechanism_ref": mech["name"],
-                        "req_text":     req_text,
-                        "status":       "draft",
-                        "staleness":    "current",
-                        "version":      1,
-                        "approved_by":  None,
-                        "approved_at":  None,
-                        "comments":     [],
-                        "created_at":   now,
-                        "updated_at":   now,
+                        "req_text":      req_text,
+                        "status":        "draft",
+                        "staleness":     "current",
+                        "version":       1,
+                        "approved_by":   None,
+                        "approved_at":   None,
+                        "comments":      [],
+                        "created_at":    now,
+                        "updated_at":    now,
                     }
-
                     await db.fsrs.insert_one(fsr_doc)
                     fsr_counter += 1
                     count       += 1
@@ -211,7 +234,7 @@ async def poll_fsr_generation(
 
 
 # ==============================================================================
-# EDIT / APPROVE / COMMENT
+# EDIT
 # ==============================================================================
 
 @router.put("/{doc_id}/fsrs/{fsr_id}")
@@ -222,7 +245,7 @@ async def update_fsr(
     user_id: str                  = Depends(get_mongo_user_id),
     db:      AsyncIOMotorDatabase = Depends(get_db),
 ):
-    """Edit FSR text. Bumps version and sets status to 'edited'."""
+    """Edit FSR text. Bumps version — does NOT change status."""
     fsr = await db.fsrs.find_one({"_id": ObjectId(fsr_id)})
     if not fsr:
         raise HTTPException(status_code=404, detail="FSR not found")
@@ -232,12 +255,36 @@ async def update_fsr(
         {"_id": ObjectId(fsr_id)},
         {"$set": {
             "req_text":   body.req_text,
-            "status":     "edited",
             "version":    new_version,
             "updated_at": datetime.utcnow(),
         }}
     )
     return {"success": True, "version": new_version}
+
+
+# ==============================================================================
+# STATUS TRANSITIONS
+# ==============================================================================
+
+@router.patch("/{doc_id}/fsrs/{fsr_id}/submit-review")
+async def submit_for_review(
+    doc_id:  str,
+    fsr_id:  str,
+    user_id: str                  = Depends(get_mongo_user_id),
+    db:      AsyncIOMotorDatabase = Depends(get_db),
+):
+    """Transition FSR draft → in_review."""
+    fsr = await db.fsrs.find_one({"_id": ObjectId(fsr_id)})
+    if not fsr:
+        raise HTTPException(status_code=404, detail="FSR not found")
+    if fsr.get("status") == "approved":
+        raise HTTPException(status_code=409, detail="Approved FSRs cannot be sent for review")
+
+    await db.fsrs.update_one(
+        {"_id": ObjectId(fsr_id)},
+        {"$set": {"status": "in_review", "updated_at": datetime.utcnow()}}
+    )
+    return {"fsr_id": fsr_id, "status": "in_review"}
 
 
 @router.post("/{doc_id}/fsrs/{fsr_id}/comments")
@@ -288,6 +335,7 @@ async def unapprove_single_fsr(
     user_id: str                  = Depends(get_mongo_user_id),
     db:      AsyncIOMotorDatabase = Depends(get_db),
 ):
+    """Unapprove → goes back to in_review, not draft."""
     fsr = await db.fsrs.find_one({"_id": ObjectId(fsr_id)})
     if not fsr:
         raise HTTPException(status_code=404, detail="FSR not found")
@@ -297,7 +345,7 @@ async def unapprove_single_fsr(
     await db.fsrs.update_one(
         {"_id": ObjectId(fsr_id)},
         {"$set": {
-            "status":          "edited",
+            "status":          "in_review",
             "approved_by":     None,
             "approved_at":     None,
             "unapproval_note": body.note or "",
@@ -306,8 +354,8 @@ async def unapprove_single_fsr(
             "updated_at":      datetime.utcnow(),
         }}
     )
-    logger.info(f"[FSR] {fsr_id} unapproved by {user_id}")
-    return {"fsr_id": fsr_id, "status": "edited"}
+    logger.info(f"[FSR] {fsr_id} unapproved by {user_id} → in_review")
+    return {"fsr_id": fsr_id, "status": "in_review"}
 
 
 @router.get("/{doc_id}/fsrs/export")
@@ -317,7 +365,6 @@ async def export_fsrs(
     user_id: str                  = Depends(get_mongo_user_id),
     db:      AsyncIOMotorDatabase = Depends(get_db),
 ):
-    """Export FSR document. format = csv | pdf (pdf TBD)."""
     if format not in ("csv", "pdf"):
         raise HTTPException(status_code=400, detail="format must be 'csv' or 'pdf'")
 

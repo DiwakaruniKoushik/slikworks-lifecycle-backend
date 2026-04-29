@@ -9,7 +9,7 @@ from app.deps import get_db, get_mongo_user_id, get_raw_token
 from app.adapters.hazop_adapter import HazopAdapter
 from app.adapters.hara_adapter import HaraAdapter
 from app.services.snapshot import pull_and_snapshot, store_safety_goals_from_hara, store_hazards_from_hazop
-#from app.services.staleness import get_staleness_report, acknowledge_staleness
+from app.services.staleness import get_staleness_report, acknowledge_staleness
 from bson import ObjectId
 
 router = APIRouter()

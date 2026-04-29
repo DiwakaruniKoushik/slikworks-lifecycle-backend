@@ -211,9 +211,13 @@ async def store_hazards_from_hazop(
 
     enriched_mappings = []
     for m in mappings:
+        fid = m.get("functionId")
+        if fid and fid not in func_map:
+            # Orphaned mapping — function was deleted from HAZOP study, skip it
+            continue
         enriched_mappings.append({
-            "functionId":    m.get("functionId"),
-            "functionName":  func_map.get(m.get("functionId"), m.get("functionId")),
+            "functionId":    fid,
+            "functionName":  func_map.get(fid, fid),
             "guidewordId":   m.get("guidewordId"),
             "guidewordName": gw_map.get(m.get("guidewordId"), m.get("guidewordId")),
             "hazardIds":     m.get("hazardIds", []),
