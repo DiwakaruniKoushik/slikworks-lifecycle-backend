@@ -23,6 +23,7 @@ router = APIRouter()
 
 class GenerateMechanismsRequest(BaseModel):
     goal_id: str
+    force:   bool = False  # when True, deletes existing AI mechanisms before regenerating
 
 
 class AddMechanismRequest(BaseModel):
@@ -45,11 +46,12 @@ class UpdateGoalFttiRequest(BaseModel):
 
 
 class CreateManualGoalRequest(BaseModel):
-    safety_goal:    str
-    asil:           str
-    safe_state:     Optional[str] = ""
-    ftti:           Optional[str] = None
-    safety_goal_id: Optional[str] = None  # auto-generated if omitted
+    safety_goal:         str
+    asil:                str
+    safe_state:          Optional[str] = ""
+    ftti:                Optional[str] = None
+    safety_goal_id:      Optional[str] = None  # auto-generated if omitted
+    generation_context:  Optional[str] = None  # engineer assumptions for AI mechanism generation
 
 
 class UpdateManualGoalRequest(BaseModel):
@@ -58,6 +60,10 @@ class UpdateManualGoalRequest(BaseModel):
     safe_state:     Optional[str] = None
     safety_goal_id: Optional[str] = None
     # ftti is intentionally excluded here — use PATCH /goals/{goal_id}/ftti
+
+
+class UpdateGoalContextRequest(BaseModel):
+    generation_context: Optional[str] = None
 
 
 # ==============================================================================
@@ -217,17 +223,18 @@ async def create_manual_goal(
     sg_id = (body.safety_goal_id or "").strip() or await _next_goal_id(db, doc_id)
     now   = datetime.utcnow()
     doc   = {
-        "doc_id":         doc_id,
-        "source":         "manual",
-        "link_id":        None,           # never touches HARA refresh logic
-        "safety_goal_id": sg_id,
-        "safety_goal":    body.safety_goal,
-        "asil":           body.asil,
-        "safe_state":     body.safe_state or "",
-        "ftti":           body.ftti,
-        "created_by":     user_id,
-        "created_at":     now,
-        "updated_at":     now,
+        "doc_id":               doc_id,
+        "source":               "manual",
+        "link_id":              None,
+        "safety_goal_id":       sg_id,
+        "safety_goal":          body.safety_goal,
+        "asil":                 body.asil,
+        "safe_state":           body.safe_state or "",
+        "ftti":                 body.ftti,
+        "generation_context":   body.generation_context or None,
+        "created_by":           user_id,
+        "created_at":           now,
+        "updated_at":           now,
     }
     result = await db.safety_goals.insert_one(doc)
     doc["_id"]        = str(result.inserted_id)
@@ -314,6 +321,35 @@ async def update_goal_ftti(
 
 
 # ==============================================================================
+# UPDATE GENERATION CONTEXT PER GOAL (works for both HARA and manual goals)
+# ==============================================================================
+
+@router.patch("/{doc_id}/goals/{goal_id}/context")
+async def update_goal_context(
+    doc_id:  str,
+    goal_id: str,
+    body:    UpdateGoalContextRequest,
+    user_id: str                  = Depends(get_mongo_user_id),
+    db:      AsyncIOMotorDatabase = Depends(get_db),
+):
+    """
+    Save engineer assumptions / constraints for AI mechanism generation.
+    Stored on the safety goal doc; injected into the generation prompt.
+    Works for both HARA-linked and manual goals.
+    """
+    result = await db.safety_goals.update_one(
+        {"_id": ObjectId(goal_id)},
+        {"$set": {
+            "generation_context": body.generation_context or None,
+            "updated_at":         datetime.utcnow(),
+        }}
+    )
+    if result.matched_count == 0:
+        raise HTTPException(status_code=404, detail="Safety goal not found")
+    return {"success": True, "generation_context": body.generation_context}
+
+
+# ==============================================================================
 # LIST — unions HARA goals + manual goals
 # ==============================================================================
 
@@ -382,14 +418,20 @@ async def generate_for_goal(
         doc_id=doc_id,
         goal=goal,
         item_name=doc["item_def"].get("name", ""),
+        force=body.force,
     )
 
     return {"job_id": job_id, "status": "pending"}
 
 
-async def _run_generation(db, job_id: str, doc_id: str, goal: dict, item_name: str):
+async def _run_generation(db, job_id: str, doc_id: str, goal: dict, item_name: str, force: bool = False):
     try:
         arch_b64, arch_media_type = await _load_arch_diagram(db, doc_id)
+        goal_id = str(goal["_id"])
+
+        if force:
+            deleted = await db.mechanisms.delete_many({"goal_id": goal_id, "source": "ai"})
+            logger.info(f"[MECHANISMS] Force regen — deleted {deleted.deleted_count} AI mechanisms for goal {goal_id}")
 
         mechanisms = await generate_mechanisms(
             safety_goal=goal.get("safety_goal", ""),
@@ -400,10 +442,10 @@ async def _run_generation(db, job_id: str, doc_id: str, goal: dict, item_name: s
             ftti=goal.get("ftti") or "Not specified",
             arch_diagram_b64=arch_b64,
             arch_diagram_media_type=arch_media_type or "image/png",
+            generation_context=goal.get("generation_context") or None,
         )
 
         now      = datetime.utcnow()
-        goal_id  = str(goal["_id"])
         inserted = []
 
         for mech in mechanisms:
@@ -592,6 +634,7 @@ async def _run_generation_all(db, job_id: str, doc_id: str, goals: list, item_na
                     ftti=goal.get("ftti") or "Not specified",
                     arch_diagram_b64=arch_b64,
                     arch_diagram_media_type=arch_media_type or "image/png",
+                    generation_context=goal.get("generation_context") or None,
                 )
                 now      = datetime.utcnow()
                 inserted = []

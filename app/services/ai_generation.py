@@ -38,6 +38,7 @@ Rules:
 - If the FTTI is provided, at least one mechanism must address how the fault is detected and handled within that interval
 - Each mechanism name must be concise (<=10 words); description must be specific enough to derive requirements from
 - If an architecture diagram is provided, reference specific architectural elements (ECUs, modules, channels, interfaces) in the mechanism descriptions where applicable — this improves traceability to the system design
+- If engineer assumptions or constraints are provided, treat them as binding guidance. Prioritise mechanisms that align with those assumptions and avoid approaches that contradict them.
 
 Respond ONLY with a valid JSON array. No preamble, no markdown, no explanation.
 Format:
@@ -66,6 +67,12 @@ The architecture diagram above shows the system architecture. Where applicable, 
 
 Generate between 1 and 5 safety mechanisms. Prefer quality over quantity. Only include mechanisms that are substantively different from each other and directly traceable to the safety goal."""
 
+CONTEXT_SECTION = """
+Engineer Assumptions / Constraints:
+{generation_context}
+
+Take these assumptions into account when selecting and describing mechanisms. Avoid approaches that contradict them."""
+
 
 async def generate_mechanisms(
     safety_goal:               str,
@@ -76,11 +83,14 @@ async def generate_mechanisms(
     ftti:                      str = "Not specified",
     arch_diagram_b64:          str | None = None,
     arch_diagram_media_type:   str = "image/png",
+    generation_context:        str | None = None,
 ) -> list[dict]:
     """
     Generate safety mechanisms for a safety goal.
     If arch_diagram_b64 is provided the call is multimodal — the image is sent
     alongside the prompt so Claude can reference architectural elements.
+    If generation_context is provided it is appended to the user prompt as a
+    binding constraints section (kept out of the system prompt for cacheability).
     Returns list of {"name": str, "description": str}.
     """
     template = MECHANISM_USER_WITH_DIAGRAM if arch_diagram_b64 else MECHANISM_USER
@@ -92,6 +102,12 @@ async def generate_mechanisms(
         hazardous_event=hazardous_event or "Not specified",
         ftti=ftti or "Not specified",
     )
+
+    # Append engineer context to user prompt (not system — keeps system cacheable)
+    if generation_context and generation_context.strip():
+        text_prompt += CONTEXT_SECTION.format(
+            generation_context=generation_context.strip()
+        )
 
     if arch_diagram_b64:
         # Strip data-URL prefix if present (e.g. "data:image/png;base64,...")
@@ -151,8 +167,11 @@ async def generate_mechanisms(
     if not result:
         raise ValueError("AI returned zero valid mechanisms")
 
-    logger.info(f"[AI] Generated {len(result)} mechanisms for goal: {safety_goal[:60]}"
-                + (" (with arch diagram)" if arch_diagram_b64 else ""))
+    logger.info(
+        f"[AI] Generated {len(result)} mechanisms for goal: {safety_goal[:60]}"
+        + (" (with arch diagram)" if arch_diagram_b64 else "")
+        + (" (with context)" if generation_context else "")
+    )
     return result
 
 
